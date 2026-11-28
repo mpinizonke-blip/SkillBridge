@@ -1,6 +1,7 @@
 
 import { useState, type FormEvent, type CSSProperties } from 'react';
 import Link from 'next/link';
+import GoogleAuthPanel, { type GoogleAuthResult } from '../components/GoogleAuthPanel';
 
 const API = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4001';
 
@@ -11,7 +12,10 @@ export default function Register() {
     password: '',
     confirmPassword: '',
     role: 'SEEKER',
-    skills: ''
+    skills: '',
+    phoneNumber: '',
+    linkedInUrl: '',
+    jobAlertsEnabled: false
   });
 
   const [message, setMessage] = useState('');
@@ -28,9 +32,15 @@ export default function Register() {
     boxSizing: 'border-box'
   };
 
-  const update = (key: keyof typeof form, value: string) => {
+  const update = (key: keyof typeof form, value: string | boolean) => {
     setForm(previous => ({ ...previous, [key]: value }));
   };
+
+  function acceptGoogleSession(data: GoogleAuthResult) {
+    sessionStorage.setItem('skillbridge_token', data.token);
+    sessionStorage.setItem('skillbridge_user', JSON.stringify(data.user));
+    window.location.assign('/dashboard/overview');
+  }
 
   async function register(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -47,6 +57,11 @@ export default function Register() {
       return;
     }
 
+    if (form.phoneNumber.replace(/\D/g, '').length < 7) {
+      setMessage('Enter a valid contact phone number.');
+      return;
+    }
+
     setLoading(true);
 
     try {
@@ -58,6 +73,9 @@ export default function Register() {
           email: form.email,
           password: form.password,
           role: form.role,
+          phoneNumber: form.phoneNumber,
+          linkedInUrl: form.role === 'SEEKER' ? form.linkedInUrl : '',
+          jobAlertsEnabled: form.role === 'SEEKER' && form.jobAlertsEnabled,
           skills: form.role === 'SEEKER' ? form.skills : ''
         })
       });
@@ -93,7 +111,16 @@ export default function Register() {
       color: '#142338',
       paddingBottom: 40
     }}>
-      <header style={{
+      <style jsx global>{`
+        @media (max-width: 640px) {
+          .sb-register-main { margin: 16px 12px !important; padding: 20px 16px !important; }
+          .sb-register-main h1 { font-size: 26px; line-height: 1.2; margin-top: 0; }
+          .sb-register-main input, .sb-register-main select { font-size: 16px; }
+          .sb-register-header { padding: 16px !important; }
+          .sb-register-main button { min-height: 44px; }
+        }
+      `}</style>
+      <header className="sb-register-header" style={{
         background: '#122c45',
         padding: '22px 6%',
         color: 'white'
@@ -108,7 +135,7 @@ export default function Register() {
         </Link>
       </header>
 
-      <main style={{
+      <main className="sb-register-main" style={{
         maxWidth: 480,
         margin: '45px auto',
         padding: 25,
@@ -118,6 +145,13 @@ export default function Register() {
       }}>
         <h1>Create your account</h1>
         <p>Join SkillBridge SA and connect your skills to opportunity.</p>
+
+        <GoogleAuthPanel onAuthenticated={acceptGoogleSession} />
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10, margin: '18px 0' }}>
+          <div style={{ height: 1, background: '#dbe3ed', flex: 1 }} />
+          <span style={{ color: '#52647a', fontSize: 13 }}>or register with email</span>
+          <div style={{ height: 1, background: '#dbe3ed', flex: 1 }} />
+        </div>
 
         <form onSubmit={register}>
           <label htmlFor="name">Full name</label>
@@ -140,6 +174,14 @@ export default function Register() {
             onChange={e => update('email', e.target.value)}
           />
 
+          <label htmlFor="phone">Contact phone number (required)</label>
+          <input id="phone" type="tel" autoComplete="tel" style={input}
+            required maxLength={30} placeholder="e.g. 082 123 4567" value={form.phoneNumber}
+            onChange={e => update('phoneNumber', e.target.value)} />
+          <p style={{fontSize:13,color:'#52647a',marginTop:-10,marginBottom:16}}>
+            Kept private in your account. Employers do not automatically see your number.
+          </p>
+
           <label htmlFor="role">I am a</label>
           <select
             id="role"
@@ -161,6 +203,21 @@ export default function Register() {
                 value={form.skills}
                 onChange={e => update('skills', e.target.value)}
               />
+            </>
+          )}
+
+          {form.role === 'SEEKER' && (
+            <>
+              <label htmlFor="linkedin-url">LinkedIn profile URL (optional)</label>
+              <input id="linkedin-url" type="url" style={input} value={form.linkedInUrl}
+                placeholder="https://www.linkedin.com/in/yourname"
+                onChange={e => update('linkedInUrl', e.target.value)} />
+              <label style={{display:'flex',alignItems:'flex-start',gap:10,lineHeight:1.5,marginBottom:16}}>
+                <input type="checkbox" style={{marginTop:5,flexShrink:0}}
+                  checked={form.jobAlertsEnabled}
+                  onChange={e => update('jobAlertsEnabled', e.target.checked)} />
+                <span>Email me opportunities matching my skills. Optional. I can turn this off in Contact &amp; Alerts.</span>
+              </label>
             </>
           )}
 

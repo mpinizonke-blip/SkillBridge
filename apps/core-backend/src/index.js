@@ -2,6 +2,7 @@ const {
   sendApplicationStatusEmail,
   sendPasswordResetEmail
 } = require('./emailService');
+const { sendWelcomeEmail, sendGoogleLinkEmail } = require('./welcomeEmail');
 'use strict';
 
 require('dotenv').config();
@@ -9,6 +10,13 @@ require('dotenv').config();
 const multer = require('multer');
 const cloudinary = require('cloudinary').v2;
 const { Readable } = require('stream');
+const {
+  uploadFolder,
+  imageSignatureValid,
+  cloudinaryConfigured,
+  saveLocalProfilePicture,
+  deleteLocalProfilePicture
+} = require('./localProfilePictures');
 
 cloudinary.config({
   cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
@@ -25,6 +33,13 @@ const profileUpload = multer({
     } else {
       cb(new Error('Only JPG, PNG and WebP images are allowed'));
     }
+  }
+});
+const identityUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 5 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => {
+    cb(null, ['application/pdf', 'image/jpeg', 'image/png'].includes(file.mimetype));
   }
 });
 const certificateUpload = multer({
@@ -51,27 +66,26 @@ const cors = require('cors');
 const jwt = require('jsonwebtoken');
 const bcrypt = require('bcryptjs');
 const { Sequelize, DataTypes, UniqueConstraintError } = require('sequelize');
+const { sequelizeArguments } = require('./dbConfig');
+const { JOB_STATUSES } = require('./constants');
+const { normaliseSkills, publicLocation } = require('./profileHelpers');
+const { missingApplicationProfileFields } = require('./profileCompleteness');
+const { validateExperience, totalExperienceYears } = require('./workExperience');
+const { proofKey, validProof, writeProof, readProof, deleteProof } = require('./privateIdentityProof');
+const { normalisePhone, requirePhoneNumber, normaliseLinkedInUrl, parseJobAlertChoice } = require('./contactPreferences');
+const { verifyGoogleCredential, googleAccountStatus, sessionForUser } = require('./googleAuth');
 
 // --------------------------------------------------
 // 1. ENVIRONMENT AND DATABASE CONFIGURATION
 // --------------------------------------------------
 
-if (!process.env.DB_PASSWORD || !process.env.JWT_SECRET) {
-  console.error('Set DB_PASSWORD and JWT_SECRET in .env');
+if (!process.env.JWT_SECRET || process.env.JWT_SECRET.length < 32) {
+  console.error('Set a JWT_SECRET with at least 32 characters in .env');
   process.exit(1);
 }
 
-const db = new Sequelize(
-  process.env.DB_NAME || 'skillbridge_sa',
-  process.env.DB_USER || 'postgres',
-  process.env.DB_PASSWORD,
-  {
-    host: process.env.DB_HOST || 'localhost',
-    port: Number(process.env.DB_PORT || 5432),
-    dialect: 'postgres',
-    logging: false
-  }
-);
+// Support hosted DATABASE_URL and local DB_* credentials.
+const db = new Sequelize(...sequelizeArguments(process.env));
 
 // --------------------------------------------------
 // 2. DATABASE MODELS
@@ -90,6 +104,14 @@ const User = db.define('User', {
     type: DataTypes.STRING,
     allowNull: false
   },
+  // Private account-level contact details, never included in employer applicant responses.
+  phoneNumber: { type: DataTypes.STRING(30), defaultValue: '' },
+  linkedInUrl: { type: DataTypes.STRING(255), defaultValue: '' },
+  // Google's stable subject (sub), not the email, identifies the linked account.
+  googleSub: { type: DataTypes.STRING(255), allowNull: true, unique: true },
+  jobAlertsEnabled: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false },
+  jobAlertsConsentedAt: { type: DataTypes.DATE, allowNull: true },
+  jobAlertsOptedOutAt: { type: DataTypes.DATE, allowNull: true },
   email: {
     type: DataTypes.STRING,
     allowNull: false,
@@ -111,6 +133,20 @@ const User = db.define('User', {
     type: DataTypes.STRING,
     defaultValue: ''
   },
+  // Full street address stays private. Only suburb/city/province are shown to employers.
+  streetAddress: { type: DataTypes.STRING, defaultValue: '' },
+  suburb: { type: DataTypes.STRING, defaultValue: '' },
+  city: { type: DataTypes.STRING, defaultValue: '' },
+  province: { type: DataTypes.STRING, defaultValue: '' },
+  postalCode: { type: DataTypes.STRING, defaultValue: '' },
+  university: { type: DataTypes.STRING, defaultValue: '' },
+  studyStatus: { type: DataTypes.STRING, defaultValue: '' },
+  nationality: { type: DataTypes.STRING, defaultValue: '' },
+  // Private. Never include these storage fields in employer API responses.
+  identityProofId: { type: DataTypes.STRING, defaultValue: '' },
+  identityProofMimeType: { type: DataTypes.STRING, defaultValue: '' },
+  identityProofFilename: { type: DataTypes.STRING, defaultValue: '' },
+  graduationYear: { type: DataTypes.INTEGER, allowNull: true },
   educationLevel: {
     type: DataTypes.STRING,
     defaultValue: ''
@@ -175,7 +211,7 @@ const Job = db.define('Job', {
     defaultValue: 'ANY'
   },
   status: {
-    type: DataTypes.ENUM('PENDING', 'APPROVED', 'REJECTED'),
+    type: DataTypes.ENUM(...JOB_STATUSES),
     defaultValue: 'PENDING'
   }
 });
@@ -190,6 +226,15 @@ const Application = db.define('Application', {
     ),
     defaultValue: 'APPLIED'
   }
+});
+
+const WorkExperience = db.define('WorkExperience', {
+  company: { type: DataTypes.STRING, allowNull: false },
+  jobTitle: { type: DataTypes.STRING, allowNull: false },
+  startDate: { type: DataTypes.DATEONLY, allowNull: false },
+  endDate: { type: DataTypes.DATEONLY, allowNull: true },
+  isCurrent: { type: DataTypes.BOOLEAN, defaultValue: false },
+  description: { type: DataTypes.TEXT, defaultValue: '' }
 });
 
 // --------------------------------------------------
@@ -221,6 +266,9 @@ const Certificate = db.define('Certificate', {
 });
 // 3. DATABASE RELATIONSHIPS
 // --------------------------------------------------
+
+User.hasMany(WorkExperience, { foreignKey: 'seekerId', onDelete: 'CASCADE' });
+WorkExperience.belongsTo(User, { foreignKey: 'seekerId' });
 
 User.hasMany(Job, { foreignKey: 'employerId' });
 
@@ -281,6 +329,16 @@ app.use(cors({
 
 app.use(express.json({ limit: '30kb' }));
 
+// Local development only: uploaded photos can be displayed without Cloudinary.
+// Production must use configured Cloudinary storage.
+if (process.env.NODE_ENV !== 'production') {
+  app.use('/uploads/profile-pictures', express.static(uploadFolder, {
+    fallthrough: false,
+    index: false,
+    dotfiles: 'deny'
+  }));
+}
+
 const secret = process.env.JWT_SECRET;
 
 const clean = value => String(value || '').trim();
@@ -326,6 +384,8 @@ async function auth(req, res, next) {
       });
     }
 
+    // Permissions always use the current database role, not a stale JWT claim.
+    req.user.role = account.role;
     next();
   } catch {
     res.status(401).json({
@@ -343,6 +403,60 @@ const permit = (...roles) => (req, res, next) => {
     error: 'Not permitted'
   });
 };
+
+
+// --------------------------------------------------
+// PRIVATE CONTACT DETAILS AND OPT-IN JOB ALERT PREFERENCES
+// --------------------------------------------------
+app.get('/api/account/contact', auth, wrap(async (req, res) => {
+  const account = await User.findByPk(req.user.id);
+  if (!account) return res.status(404).json({ error: 'Account not found' });
+  res.set('Cache-Control', 'no-store');
+  res.json({
+    email: account.email,
+    phoneNumber: account.phoneNumber || '',
+    linkedInUrl: account.linkedInUrl || '',
+    googleLinked: Boolean(account.googleSub),
+    jobAlertsEnabled: account.role === 'SEEKER' && account.jobAlertsEnabled === true
+  });
+}));
+
+app.patch('/api/account/contact', auth, wrap(async (req, res) => {
+  const account = await User.findByPk(req.user.id);
+  if (!account) return res.status(404).json({ error: 'Account not found' });
+  if (req.body.phoneNumber !== undefined) {
+    const parsed = requirePhoneNumber(req.body.phoneNumber);
+    if (parsed.error) return res.status(400).json({ error: parsed.error });
+    account.phoneNumber = parsed.value;
+  }
+  if (req.body.linkedInUrl !== undefined) {
+    const parsed = normaliseLinkedInUrl(req.body.linkedInUrl);
+    if (parsed.error) return res.status(400).json({ error: parsed.error });
+    account.linkedInUrl = parsed.value;
+  }
+  if (req.body.jobAlertsEnabled !== undefined) {
+    const preference = parseJobAlertChoice(req.body.jobAlertsEnabled, account.role);
+    if (preference.error) return res.status(400).json({ error: preference.error });
+    if (preference.value !== account.jobAlertsEnabled) {
+      account.jobAlertsEnabled = preference.value;
+      if (preference.value) {
+        account.jobAlertsConsentedAt = new Date();
+      } else {
+        account.jobAlertsOptedOutAt = new Date();
+      }
+    }
+  }
+  if (!account.phoneNumber) return res.status(400).json({ error: 'Enter a contact phone number before saving.' });
+  await account.save();
+  res.set('Cache-Control', 'no-store');
+  res.json({
+    email: account.email,
+    phoneNumber: account.phoneNumber || '',
+    linkedInUrl: account.linkedInUrl || '',
+    googleLinked: Boolean(account.googleSub),
+    jobAlertsEnabled: account.role === 'SEEKER' && account.jobAlertsEnabled === true
+  });
+}));
 
 // --------------------------------------------------
 // 6. HEALTH CHECK
@@ -362,6 +476,10 @@ app.post('/api/auth/register', wrap(async (req, res) => {
   const password = String(req.body.password || '');
   const role = req.body.role;
   const skills = clean(req.body.skills);
+  const phone = requirePhoneNumber(req.body.phoneNumber);
+  const linkedin = normaliseLinkedInUrl(req.body.linkedInUrl);
+  const preference = parseJobAlertChoice(req.body.jobAlertsEnabled, role);
+  if (phone.error || linkedin.error || preference.error) return res.status(400).json({ error: phone.error || linkedin.error || preference.error });
 
   if (!name || !email || !password) {
     return res.status(400).json({
@@ -404,8 +522,15 @@ app.post('/api/auth/register', wrap(async (req, res) => {
       email,
       passwordHash: await bcrypt.hash(password, 12),
       role,
-      skills
+      skills,
+      phoneNumber: phone.value,
+      linkedInUrl: linkedin.value,
+      jobAlertsEnabled: preference.value,
+      jobAlertsConsentedAt: preference.value ? new Date() : null
     });
+
+    // Transactional onboarding email. Delivery failure must not undo registration.
+    void sendWelcomeEmail({ email: user.email, name: user.name, role: user.role });
 
     return res.status(201).json({
       message: 'Account created successfully',
@@ -628,6 +753,119 @@ app.post('/api/auth/login', wrap(async (req, res) => {
 }));
 
 // --------------------------------------------------
+// GOOGLE SIGN-IN AND EXPLICIT EXISTING-ACCOUNT LINKING
+// --------------------------------------------------
+
+const googleSignInLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 20, standardHeaders: 'draft-7', legacyHeaders: false });
+
+async function checkedGoogleIdentity(credential, res) {
+  try {
+    return await verifyGoogleCredential(credential, process.env.GOOGLE_CLIENT_ID);
+  } catch (error) {
+    const disabled = error.code === 'NOT_CONFIGURED';
+    res.status(disabled ? 503 : 401).json({ error: error.message });
+    return null;
+  }
+}
+
+app.post('/api/auth/google', googleSignInLimiter, wrap(async (req, res) => {
+  const identity = await checkedGoogleIdentity(req.body.credential, res);
+  if (!identity) return;
+  res.set('Cache-Control', 'no-store');
+
+  const linked = await User.findOne({ where: { googleSub: identity.sub } });
+  if (linked) return res.json(sessionForUser(linked, secret));
+
+  const emailOwner = await User.findOne({ where: { email: identity.email } });
+  const status = googleAccountStatus(linked, emailOwner);
+  if (status === 'LINK_REQUIRED') {
+    return res.status(409).json({
+      code: 'ACCOUNT_LINK_REQUIRED',
+      error: 'This email already has a SkillBridge account. Sign in with your password, then connect Google under Contact & Alerts.'
+    });
+  }
+
+  // Google never bypasses required role and contact details at registration.
+  if (!req.body.registration) {
+    return res.json({
+      needsRegistration: true,
+      email: identity.email,
+      name: identity.name
+    });
+  }
+
+  const registration = req.body.registration;
+  if (typeof registration !== 'object' || Array.isArray(registration)) {
+    return res.status(400).json({ error: 'Invalid registration information' });
+  }
+  const role = registration.role;
+  if (!['SEEKER', 'EMPLOYER'].includes(role)) {
+    return res.status(400).json({ error: 'Select Job Seeker or Employer' });
+  }
+  const phone = requirePhoneNumber(registration.phoneNumber);
+  const preference = parseJobAlertChoice(registration.jobAlertsEnabled, role);
+  if (phone.error || preference.error) {
+    return res.status(400).json({ error: phone.error || preference.error });
+  }
+  try {
+    // A random, unrecoverable password hash keeps existing session invalidation
+    // and passwordHash NOT NULL constraints compatible with social-only users.
+    const user = await User.create({
+      name: identity.name,
+      email: identity.email,
+      googleSub: identity.sub,
+      passwordHash: await bcrypt.hash(crypto.randomBytes(48).toString('hex'), 12),
+      role,
+      phoneNumber: phone.value,
+      skills: '',
+      jobAlertsEnabled: preference.value,
+      jobAlertsConsentedAt: preference.value ? new Date() : null
+    });
+    // Only newly created Google accounts receive this welcome email.
+    void sendWelcomeEmail({ email: user.email, name: user.name, role: user.role });
+    return res.status(201).json(sessionForUser(user, secret));
+  } catch (error) {
+    if (error instanceof UniqueConstraintError) {
+      return res.status(409).json({ error: 'An account already exists. Sign in or link Google from Contact & Alerts.' });
+    }
+    throw error;
+  }
+}));
+
+app.post('/api/account/google/link', auth, googleSignInLimiter, wrap(async (req, res) => {
+  const account = await User.findByPk(req.user.id);
+  if (!account) return res.status(401).json({ error: 'Please log in again' });
+  if (account.googleSub) return res.status(409).json({ error: 'Google is already connected to this account' });
+
+  // Require recent proof of the existing local password before linking a new
+  // external login method; bearer-token possession alone is not sufficient.
+  if (typeof req.body.password !== 'string' ||
+      !await bcrypt.compare(req.body.password, account.passwordHash)) {
+    return res.status(401).json({ error: 'Enter your current SkillBridge password to connect Google' });
+  }
+  const identity = await checkedGoogleIdentity(req.body.credential, res);
+  if (!identity) return;
+  // Linking is explicitly authorised by both the local password and the
+  // verified Google token. Google email may differ; the account email stays unchanged.
+  const alreadyLinked = await User.findOne({ where: { googleSub: identity.sub } });
+  if (alreadyLinked) return res.status(409).json({ error: 'This Google account is already connected to another user' });
+  try {
+    account.googleSub = identity.sub;
+    await account.save();
+    // Send a security confirmation to the existing SkillBridge account email.
+    // Do not send a welcome email or create a new account during linking.
+    void sendGoogleLinkEmail({ email: account.email, name: account.name });
+    res.set('Cache-Control', 'no-store');
+    return res.json({ googleLinked: true, message: 'Google sign-in connected successfully' });
+  } catch (error) {
+    if (error instanceof UniqueConstraintError) {
+      return res.status(409).json({ error: 'This Google account is already linked elsewhere' });
+    }
+    throw error;
+  }
+}));
+
+// --------------------------------------------------
 // --------------------------------------------------
 // JOB SEEKER PROFILE
 // --------------------------------------------------
@@ -648,44 +886,56 @@ app.post(
     if (!req.file) {
       return res.status(400).json({ error: 'Please select an image' });
     }
+    if (!imageSignatureValid(req.file.buffer, req.file.mimetype)) {
+      return res.status(400).json({ error: 'Choose a valid JPG, PNG or WebP image' });
+    }
 
     const user = await User.findByPk(req.user.id);
+    if (!user) return res.status(404).json({ error: 'Profile not found' });
 
-    if (!user) {
-      return res.status(404).json({ error: 'Profile not found' });
+    const hasCloudinary = cloudinaryConfigured(process.env);
+    if (!hasCloudinary && process.env.NODE_ENV === 'production') {
+      return res.status(503).json({ error: 'Profile picture storage is not configured' });
     }
-
-    const result = await new Promise((resolve, reject) => {
-      const stream = cloudinary.uploader.upload_stream(
-        {
-          folder: 'skillbridge/profile-pictures',
-          resource_type: 'image',
-          overwrite: false
-        },
-        (error, uploaded) => {
-          if (error) reject(error);
-          else resolve(uploaded);
-        }
-      );
-
-      stream.end(req.file.buffer);
-    });
 
     const previousPictureId = user.profilePicturePublicId;
+    const previousPictureUrl = user.profilePictureUrl;
+    let newPictureUrl;
+    let newPublicId = '';
 
-    user.profilePictureUrl = result.secure_url;
-    user.profilePicturePublicId = result.public_id;
-
-    await user.save();
-
-    if (previousPictureId) {
+    if (hasCloudinary) {
       try {
-        await cloudinary.uploader.destroy(previousPictureId);
+        const result = await new Promise((resolve, reject) => {
+          const stream = cloudinary.uploader.upload_stream(
+            { folder: 'skillbridge/profile-pictures', resource_type: 'image', overwrite: false },
+            (error, uploaded) => error ? reject(error) : resolve(uploaded)
+          );
+          stream.end(req.file.buffer);
+        });
+        newPictureUrl = result.secure_url;
+        newPublicId = result.public_id;
       } catch (error) {
-        console.error('Previous picture cleanup failed:', error);
+        console.error('Picture storage upload failed:', error);
+        return res.status(502).json({ error: 'Image storage could not upload this picture. Check your Cloudinary settings.' });
       }
+    } else {
+      newPictureUrl = await saveLocalProfilePicture(req.file.buffer, req.file.mimetype, process.env.PORT || 4001);
     }
 
+    user.profilePictureUrl = newPictureUrl;
+    user.profilePicturePublicId = newPublicId;
+    await user.save();
+
+    if (previousPictureId && hasCloudinary) {
+      cloudinary.uploader.destroy(previousPictureId).catch(error => {
+        console.error('Previous picture cleanup failed:', error);
+      });
+    }
+    if (process.env.NODE_ENV !== 'production') {
+      deleteLocalProfilePicture(previousPictureUrl, process.env.PORT || 4001).catch(error => {
+        console.error('Previous local picture cleanup failed:', error);
+      });
+    }
     res.json({ profilePictureUrl: user.profilePictureUrl });
   })
 );
@@ -914,13 +1164,14 @@ app.get(
         'id',
         'name',
         'skills',
-        'location',
+        'location', 'suburb', 'city', 'province', 'university',
+        'studyStatus', 'graduationYear',
         'educationLevel',
         'academicAverage',
         'experienceYears',
         'availability',
         'bio',
-        'profilePictureUrl'
+        'profilePictureUrl', 'linkedInUrl'
       ]
     });
 
@@ -943,18 +1194,28 @@ app.get(
       order: [['createdAt', 'DESC']]
     });
 
+    const experience = await WorkExperience.findAll({
+      where: { seekerId },
+      attributes: ['id', 'company', 'jobTitle', 'startDate', 'endDate', 'isCurrent', 'description'],
+      order: [['startDate', 'DESC']]
+    });
+
     res.json({
       profile: seeker,
-      certificates
+      certificates,
+      experience
     });
   })
 );
 app.get('/api/profile', auth, permit('SEEKER'), wrap(async (req, res) => {
   const user = await User.findByPk(req.user.id, {
     attributes: [
-      'id', 'name', 'email', 'role', 'skills',
-      'location', 'educationLevel', 'academicAverage',
-      'experienceYears', 'availability', 'bio', 'profilePictureUrl'
+      'id', 'name', 'email', 'role', 'skills', 'linkedInUrl',
+      'location', 'streetAddress', 'suburb', 'city', 'province',
+      'postalCode', 'university', 'studyStatus', 'graduationYear',
+      'nationality', 'identityProofId',
+      'educationLevel', 'academicAverage', 'experienceYears',
+      'availability', 'bio', 'profilePictureUrl'
     ]
   });
 
@@ -962,7 +1223,10 @@ app.get('/api/profile', auth, permit('SEEKER'), wrap(async (req, res) => {
     return res.status(404).json({ error: 'Profile not found' });
   }
 
-  res.json(user);
+  const { identityProofId, ...data } = user.toJSON();
+  data.hasNationalityProof = Boolean(identityProofId);
+  data.missingApplicationFields = missingApplicationProfileFields(data);
+  res.json(data);
 }));
 
 app.patch('/api/profile', auth, permit('SEEKER'), wrap(async (req, res) => {
@@ -973,16 +1237,50 @@ app.patch('/api/profile', auth, permit('SEEKER'), wrap(async (req, res) => {
   }
 
   const fields = [
-    'name', 'skills', 'location', 'educationLevel',
-    'availability', 'bio'
+    'name', 'skills', 'educationLevel', 'availability', 'bio',
+    'streetAddress', 'suburb', 'city', 'province', 'postalCode',
+    'university', 'studyStatus', 'nationality'
   ];
+  const previousStructuredArea = publicLocation(user);
 
   for (const field of fields) {
     if (req.body[field] !== undefined) {
       if (typeof req.body[field] !== 'string') {
         return res.status(400).json({ error: 'Invalid ' + field });
       }
-      user[field] = req.body[field].trim();
+      const trimmed = req.body[field].trim();
+      if (trimmed.length > (field === 'bio' ? 3000 : field === 'skills' ? 1000 : 255)) {
+        return res.status(400).json({ error: field + ' is too long' });
+      }
+      user[field] = field === 'skills' ? normaliseSkills(trimmed) : trimmed;
+    }
+  }
+
+  if (user.nationality && (user.nationality.length > 80 || !/^[\p{L} .'-]+$/u.test(user.nationality))) {
+    return res.status(400).json({ error: 'Enter a valid nationality (country name)' });
+  }
+  if (user.studyStatus && !['IN_PROGRESS', 'COMPLETED', 'OTHER'].includes(user.studyStatus)) {
+    return res.status(400).json({ error: 'Invalid study status' });
+  }
+  if (user.postalCode && !/^[0-9A-Za-z -]{2,12}$/.test(user.postalCode)) {
+    return res.status(400).json({ error: 'Enter a valid postal code' });
+  }
+  const addressFields = ['suburb', 'city', 'province'];
+  if (addressFields.some(field => req.body[field] !== undefined)) {
+    const updatedArea = publicLocation(user);
+    // Preserve old, unstructured locations until the seeker fills in the new fields.
+    // Clearing a previously structured location should still clear the old summary.
+    if (updatedArea || previousStructuredArea) user.location = updatedArea;
+  }
+
+  if (req.body.graduationYear !== undefined) {
+    const year = req.body.graduationYear;
+    if (year === null || year === '') {
+      user.graduationYear = null;
+    } else if (!Number.isInteger(year) || year < 1950 || year > 2100) {
+      return res.status(400).json({ error: 'Enter a valid graduation year' });
+    } else {
+      user.graduationYear = year;
     }
   }
 
@@ -1005,22 +1303,6 @@ app.patch('/api/profile', auth, permit('SEEKER'), wrap(async (req, res) => {
     }
   }
 
-  if (req.body.experienceYears !== undefined) {
-    const years = req.body.experienceYears;
-
-    if (
-      !Number.isInteger(years) ||
-      years < 0 ||
-      years > 60
-    ) {
-      return res.status(400).json({
-        error: 'Enter valid years of experience'
-      });
-    }
-
-    user.experienceYears = years;
-  }
-
   await user.save();
 
   res.json({
@@ -1030,6 +1312,18 @@ app.patch('/api/profile', auth, permit('SEEKER'), wrap(async (req, res) => {
     role: user.role,
     skills: user.skills,
     location: user.location,
+    streetAddress: user.streetAddress,
+    suburb: user.suburb,
+    city: user.city,
+    province: user.province,
+    postalCode: user.postalCode,
+    university: user.university,
+    linkedInUrl: user.linkedInUrl || '',
+    nationality: user.nationality,
+    hasNationalityProof: Boolean(user.identityProofId),
+    missingApplicationFields: missingApplicationProfileFields(user),
+    studyStatus: user.studyStatus,
+    graduationYear: user.graduationYear,
     educationLevel: user.educationLevel,
     academicAverage: user.academicAverage,
     experienceYears: user.experienceYears,
@@ -1038,6 +1332,116 @@ app.patch('/api/profile', auth, permit('SEEKER'), wrap(async (req, res) => {
     profilePictureUrl: user.profilePictureUrl
   });
 }));
+// --------------------------------------------------
+// WORK HISTORY (per-user, multiple entries)
+// --------------------------------------------------
+
+async function updateExperienceTotal(seekerId) {
+  const rows = await WorkExperience.findAll({ where: { seekerId } });
+  const user = await User.findByPk(seekerId);
+  if (user) {
+    user.experienceYears = totalExperienceYears(rows);
+    await user.save();
+  }
+}
+
+app.get('/api/profile/experiences', auth, permit('SEEKER'), wrap(async (req, res) => {
+  res.json(await WorkExperience.findAll({
+    where: { seekerId: req.user.id },
+    attributes: ['id', 'company', 'jobTitle', 'startDate', 'endDate', 'isCurrent', 'description'],
+    order: [['startDate', 'DESC']]
+  }));
+}));
+
+app.post('/api/profile/experiences', auth, permit('SEEKER'), wrap(async (req, res) => {
+  const result = validateExperience(req.body || {});
+  if (result.error) return res.status(400).json({ error: result.error });
+  const count = await WorkExperience.count({ where: { seekerId: req.user.id } });
+  if (count >= 30) return res.status(400).json({ error: 'Maximum 30 work history entries' });
+  const entry = await WorkExperience.create({ ...result.value, seekerId: req.user.id });
+  await updateExperienceTotal(req.user.id);
+  res.status(201).json(entry);
+}));
+
+app.patch('/api/profile/experiences/:id', auth, permit('SEEKER'), wrap(async (req, res) => {
+  const entry = await WorkExperience.findOne({ where: { id: req.params.id, seekerId: req.user.id } });
+  if (!entry) return res.status(404).json({ error: 'Experience not found' });
+  const result = validateExperience(req.body || {});
+  if (result.error) return res.status(400).json({ error: result.error });
+  await entry.update(result.value);
+  await updateExperienceTotal(req.user.id);
+  res.json(entry);
+}));
+
+app.delete('/api/profile/experiences/:id', auth, permit('SEEKER'), wrap(async (req, res) => {
+  const deleted = await WorkExperience.destroy({ where: { id: req.params.id, seekerId: req.user.id } });
+  if (!deleted) return res.status(404).json({ error: 'Experience not found' });
+  await updateExperienceTotal(req.user.id);
+  res.json({ message: 'Experience removed' });
+}));
+
+// --------------------------------------------------
+// PRIVATE IDENTITY DOCUMENTS. Never accessible by URL or employers.
+// Experimental development storage: production requires secure durable storage.
+// --------------------------------------------------
+
+app.post('/api/profile/nationality-proof', auth, permit('SEEKER'), (req, res, next) => {
+  if (process.env.NODE_ENV === 'production') {
+    return res.status(503).json({ error: 'Private production document storage is not configured yet' });
+  }
+  identityUpload.single('document')(req, res, error => {
+    if (error) return res.status(400).json({ error: error.message });
+    next();
+  });
+}, wrap(async (req, res) => {
+  if (!req.file || !validProof(req.file.buffer, req.file.mimetype)) {
+    return res.status(400).json({ error: 'Select a valid PDF, JPG or PNG up to 5 MB' });
+  }
+  const user = await User.findByPk(req.user.id);
+  if (!user || !user.nationality) {
+    return res.status(400).json({ error: 'Save your nationality before uploading a document' });
+  }
+  let key;
+  try { key = proofKey(); }
+  catch { return res.status(503).json({ error: 'Private document encryption key is not configured' }); }
+  const oldId = user.identityProofId;
+  const id = await writeProof(req.file.buffer, key);
+  try {
+    await user.update({ identityProofId: id, identityProofMimeType: req.file.mimetype,
+      identityProofFilename: req.file.originalname.slice(0, 180) });
+  } catch (error) {
+    await deleteProof(id);
+    throw error;
+  }
+  if (oldId) await deleteProof(oldId).catch(error => console.error('Old proof cleanup failed:', error));
+  res.status(201).json({ hasNationalityProof: true, message: 'Private document uploaded' });
+}));
+
+app.get('/api/profile/nationality-proof', auth, permit('SEEKER'), wrap(async (req, res) => {
+  if (process.env.NODE_ENV === 'production') {
+    return res.status(503).json({ error: 'Private production document storage is not configured yet' });
+  }
+  const user = await User.findByPk(req.user.id);
+  if (!user?.identityProofId) return res.status(404).json({ error: 'No document uploaded' });
+  let key;
+  try { key = proofKey(); }
+  catch { return res.status(503).json({ error: 'Private document encryption key is not configured' }); }
+  const buffer = await readProof(user.identityProofId, key);
+  res.set({ 'Content-Type': user.identityProofMimeType,
+    'Content-Disposition': 'attachment; filename="nationality-proof"',
+    'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
+  res.send(buffer);
+}));
+
+app.delete('/api/profile/nationality-proof', auth, permit('SEEKER'), wrap(async (req, res) => {
+  const user = await User.findByPk(req.user.id);
+  if (!user?.identityProofId) return res.status(404).json({ error: 'No document uploaded' });
+  const oldId = user.identityProofId;
+  await user.update({ identityProofId: '', identityProofMimeType: '', identityProofFilename: '' });
+  await deleteProof(oldId).catch(error => console.error('Proof cleanup failed:', error));
+  res.json({ hasNationalityProof: false });
+}));
+
 // 9. GET JOBS
 // --------------------------------------------------
 
@@ -1211,6 +1615,15 @@ app.post(
       });
     }
 
+    const seeker = await User.findByPk(req.user.id);
+    const missing = missingApplicationProfileFields(seeker || {});
+    if (missing.length) {
+      return res.status(422).json({
+        error: 'Complete your professional profile before applying: ' + missing.join(', '),
+        missingProfileFields: missing
+      });
+    }
+
     const [application, created] =
       await Application.findOrCreate({
         where: {
@@ -1270,10 +1683,11 @@ app.get('/api/applications', auth, wrap(async (req, res) => {
           'name',
           'skills',
           'educationLevel',
+          'university', 'studyStatus', 'graduationYear',
           'academicAverage',
           'experienceYears',
           'availability',
-          'location'
+          'location', 'suburb', 'city', 'province'
         ]
       }
     ],
@@ -1529,6 +1943,16 @@ async function seed() {
 (async () => {
   await db.authenticate();
 
+  // The initial sync creates tables on a completely fresh database.
+  // Existing databases keep their records; sync() is non-destructive.
+  await db.sync();
+
+  // Older databases may still have the enum without CLOSED.
+  await db.query(`
+    ALTER TYPE public."enum_Jobs_status"
+    ADD VALUE IF NOT EXISTS 'CLOSED';
+  `);
+
   await db.query(`
     ALTER TABLE public."Jobs"
     ADD COLUMN IF NOT EXISTS "experienceLevel"
@@ -1552,6 +1976,25 @@ async function seed() {
     ADD COLUMN IF NOT EXISTS "location"
     VARCHAR(255) DEFAULT '';
   `);
+
+  // Non-destructive profile extension for restored development databases.
+  // Move these changes into versioned migrations before production launch.
+  for (const field of [
+    'streetAddress', 'suburb', 'city', 'province', 'postalCode',
+    'university', 'studyStatus', 'nationality', 'identityProofId', 'identityProofMimeType', 'identityProofFilename'
+  ]) {
+    await db.query(`ALTER TABLE public."Users" ADD COLUMN IF NOT EXISTS "${field}" VARCHAR(255) DEFAULT '';`);
+  }
+  await db.query(`ALTER TABLE public."Users" ADD COLUMN IF NOT EXISTS "graduationYear" INTEGER;`);
+  // Compatibility fields for contact preferences on existing dev databases.
+  await db.query(`ALTER TABLE public."Users" ADD COLUMN IF NOT EXISTS "phoneNumber" VARCHAR(30) DEFAULT '';`);
+  await db.query(`ALTER TABLE public."Users" ADD COLUMN IF NOT EXISTS "linkedInUrl" VARCHAR(255) DEFAULT '';`);
+  // Existing development databases need this column and uniqueness protection.
+  await db.query(`ALTER TABLE public."Users" ADD COLUMN IF NOT EXISTS "googleSub" VARCHAR(255);`);
+  await db.query(`CREATE UNIQUE INDEX IF NOT EXISTS "users_google_sub_unique" ON public."Users" ("googleSub") WHERE "googleSub" IS NOT NULL;`);
+  await db.query(`ALTER TABLE public."Users" ADD COLUMN IF NOT EXISTS "jobAlertsEnabled" BOOLEAN NOT NULL DEFAULT false;`);
+  await db.query(`ALTER TABLE public."Users" ADD COLUMN IF NOT EXISTS "jobAlertsConsentedAt" TIMESTAMPTZ;`);
+  await db.query(`ALTER TABLE public."Users" ADD COLUMN IF NOT EXISTS "jobAlertsOptedOutAt" TIMESTAMPTZ;`);
 
   await db.query(`
     ALTER TABLE public."Users"
@@ -1593,7 +2036,6 @@ async function seed() {
     ADD COLUMN IF NOT EXISTS "profilePicturePublicId"
     TEXT DEFAULT '';
   `);
-  await db.sync();
   await seed();
 
   app.listen(

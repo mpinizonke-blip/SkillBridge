@@ -7,3 +7,6 @@ dist/
 build/
 coverage/
 *.log
+
+# Uploaded files on local development machines
+apps/core-backend/uploads/
